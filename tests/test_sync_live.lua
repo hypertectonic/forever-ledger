@@ -415,6 +415,69 @@ T.test("Price history: only the days the partner is missing go, one at a time", 
   ns:SyncCommand("unpair")
 end)
 
+T.test("Hour by hour: only the hours the partner is missing go, newest first", function()
+  ns:SyncCommand("unpair")
+  setup(false)
+  read()
+  ns.db.history, ns.db.historyQty, ns.db.historyHourly = {}, {}, {}
+  local key = ns.MarketKey()
+  local h = math.floor(S.now / 3600)
+  local function pastHour(ago, id, m, a, q)
+    local now = S.now
+    S.now = now - ago * 3600
+    ns:RecordPriceHistory(id, m, a, q)
+    S.now = now
+  end
+  pastHour(3, 72101, 100, 150, 7)
+  pastHour(2, 72101, 90, 90, 5)
+  pastHour(1, 72102, 2000, 4500, 46)
+  pastHour(0, 72102, 1900, 1900, 40)   -- (the hour still going: not sent)
+  -- The partner has more for the last finished hour than this account.
+  deliver({ k = "h", v = 1, books = 2, reply = true, hc = {}, hhc = { [key] = { [h - 1] = 100000 } } })
+  local hours = {}
+  for _, m in ipairs(read()) do if m.k == "hh" then hours[#hours + 1] = m end end
+  T.eq(#hours, 2, "only the hours it lacks")
+  T.eq(hours[1] and hours[1].h, h - 2, "newest first")
+  T.eq(hours[1] and hours[1].m[key], ns.Base36(72101) .. ".2i..5")
+  T.eq(hours[2] and hours[2].h, h - 3)
+  T.eq(hours[2] and hours[2].m[key], ns.Base36(72101) .. ".2s.46.7")
+  T.eq(hours[2] and hours[2].left, 0, "the last one")
+  -- A hello with days but no hours (from before November 29): no hours go.
+  deliver({ k = "h", v = 1, books = 2, reply = true, hc = {} })
+  for _, m in ipairs(read()) do T.ok(m.k ~= "hh", "no hours to an older version") end
+  ns:SyncCommand("unpair")
+end)
+
+T.test("Hour by hour: hours from the partner are merged in order, then reported once", function()
+  ns:SyncCommand("unpair")
+  setup(false)
+  read()
+  ns.db.historyHourly = {}
+  local key = ns.MarketKey()
+  local h = math.floor(S.now / 3600)
+  ns.db.historyHourly[key] = { [72301] = ("%d:120:130:4|%d:200:210:2"):format(h - 5, h - 2) }
+  local printed = {}
+  local realPrint = ns.Print
+  ns.Print = function(_, msg) printed[#printed + 1] = msg end
+  local ok, err = pcall(function()
+    -- An hour between the two it has, and the later one again, cheaper and with more listed.
+    deliver({ k = "hh", h = h - 3, left = 2, m = { [key] = ns.Base36(72301) .. ".2s..9" } })
+    deliver({ k = "hh", h = h - 2, left = 1, m = { [key] = ns.Base36(72301) .. ".2r.5u.1" } })
+    T.eq(#printed, 0, "not until the last hour")
+    -- Too old to keep, and the hour still going: left out.
+    deliver({ k = "hh", h = h - 7 * 24, left = 0, m = { [key] = ns.Base36(72302) .. ".2s.." } })
+    T.eq(ns.db.historyHourly[key][72301], ("%d:120:130:4|%d:100:100:9|%d:99:210:2"):format(h - 5, h - 3, h - 2),
+      "in order; the hour it had keeps its typical, the cheaper cheapest and the most listed")
+    T.eq(ns.db.historyHourly[key][72302], nil, "a week old")
+    T.eq(ns:MergeHistoryHour(key, h, ns.Base36(72302) .. ".2s.."), 0, "the hour still going")
+    T.eq(#printed, 1)
+    T.ok(printed[1] and printed[1]:find("filled in 2 hours of hour-by-hour prices", 1, true), "says how many hours")
+  end)
+  ns.Print = realPrint
+  assert(ok, err)
+  ns:SyncCommand("unpair")
+end)
+
 T.test("Price history: days from the partner are merged, then reported once", function()
   ns:SyncCommand("unpair")
   setup(false)

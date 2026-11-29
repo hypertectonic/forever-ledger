@@ -327,6 +327,31 @@ T.test("Price history: the last week hour by hour", function()
   S.now = now
 end)
 
+-- Frank, November 29: trends, best times to buy and sell. Hours leaving the week count
+-- toward each hour of the day, against that day's typical price.
+T.test("Hour of the day: an hour leaving the week counts against its day's typical", function()
+  start()
+  local key = ns.MarketKey()
+  local h = math.floor(S.now / 3600) - 8 * 24
+  local t = h * 3600 + 1800
+  local day, hod = ns.LocalDay(t), tonumber(date("%H", t))
+  market("history")[70071] = ("%d:900:1000"):format(day)
+  ns.FoldHour(70071, h, 950, key)
+  T.eq(market("hourProfile")[70071], ("%d:950:1"):format(hod), "5% under the day's typical")
+  ns.FoldHour(70071, h, 1050, key)
+  T.eq(market("hourProfile")[70071], ("%d:1000:2"):format(hod), "averaged over the days counted")
+  ns.FoldHour(70071, h, 9, key)
+  T.eq(market("hourProfile")[70071], ("%d:1000:2"):format(hod), "a stray listing far under is left out")
+  ns.FoldHour(70072, h, 950, key)
+  T.eq(market("hourProfile")[70072], nil, "no day price to compare with: nothing")
+  -- Saving a new hour drops the week-old one, which is counted.
+  market("historyHourly")[70073] = ("%d:800:900:3"):format(h)
+  market("history")[70073] = ("%d:800:1000"):format(day)
+  ns:RecordPriceHistory(70073, 700, 750, 2)
+  T.eq(market("hourProfile")[70073], ("%d:800:1"):format(hod), "the dropped hour")
+  T.ok(not market("historyHourly")[70073]:find(tostring(h) .. ":", 1, true), "and it's gone from the hours")
+end)
+
 T.test("Price window: hour by hour ranges", function()
   local DAY = 86400
   local now = time({ year = 2026, month = 11, day = 25, hour = 15, min = 20 })   -- a Wednesday
