@@ -109,7 +109,10 @@ local changes, pending, pendingSince, lastFired = 0, false, 0, nil
 
 local function notify()
   pending, lastFired = false, GetTime()
-  for _, name in ipairs(order) do
+  -- A copy of the order, so a listener that unregisters (itself or another) doesn't make
+  -- the next one miss this notice; one unregistered before its turn isn't called.
+  local names = { unpack(order) }
+  for _, name in ipairs(names) do
     local fn = listeners[name]
     if fn then
       local ok, err = pcall(fn)
@@ -120,9 +123,10 @@ end
 
 local function settle(seen)
   -- Still saving: wait for a quiet moment, unless it's been going on too long.
-  if changes ~= seen and GetTime() - pendingSince < MAX_WAIT then
+  local waited = GetTime() - pendingSince
+  if changes ~= seen and waited < MAX_WAIT then
     local now = changes
-    C_Timer.After(QUIET, function() settle(now) end)
+    C_Timer.After(math.min(QUIET, MAX_WAIT - waited), function() settle(now) end)
     return
   end
   notify()

@@ -92,6 +92,28 @@ T.test("API: listeners hear once after saving stops, an error in one doesn't sto
   assert(ok, err)
 end)
 
+T.test("API: a listener that unregisters itself doesn't make the next one miss the notice", function()
+  prices()
+  local heard = {}
+  api.RegisterForUpdate("OneShot", function()
+    heard[#heard + 1] = "OneShot"
+    api.UnregisterForUpdate("OneShot")
+  end)
+  api.RegisterForUpdate("Next", function() heard[#heard + 1] = "Next" end)
+  api.RegisterForUpdate("Last", function()
+    heard[#heard + 1] = "Last"
+  end)
+  local ok, err = pcall(function()
+    ns.PricesChanged()
+    T.runTimers()
+    T.same(heard, { "OneShot", "Next", "Last" }, "every listener heard it")
+  end)
+  api.UnregisterForUpdate("OneShot")
+  api.UnregisterForUpdate("Next")
+  api.UnregisterForUpdate("Last")
+  assert(ok, err)
+end)
+
 -- A stand-in for CraftProfit's list of price sources.
 local function fakeCraftProfit()
   local fired = {}
