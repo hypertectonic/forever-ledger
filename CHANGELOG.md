@@ -5,6 +5,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+### Added
+
+- **Prices for CraftProfit**: with CraftProfit installed, Forever Ledger is one of its price sources (pick Forever Ledger in its Price source setting), so its crafting profits can use your own scans. Settings, Global settings, Prices turns it off.
+- More for other addons in `ForeverLedgerAPI`: vendor prices, about how many sell a day, prices of each random-stat version of gear, and a notice when new prices are saved (docs/DEVELOPING.md).
+- With sync on, the hour-by-hour prices of the last week are filled in from your other account when the two connect, as the days already were, so the day graphs show the hours you were offline.
+- Each item's prices by hour of the day are now saved as its hours turn a week old, for showing the best times to buy and sell once there are a few weeks of them.
+
+### Changed
+
+- Price window graphs: where scans are far apart, a dotted line holds the last price until the next scan and on to now, instead of loose dots, and a thin strip under the day and week graphs marks the hours that had a scan.
 ### Fixed
 
 - A date error could stop live sync before sending characters, bags and bank when gold and sales sharing was on. Live sync now handles that date and keeps sending character data if it can't build the gold and sales history.

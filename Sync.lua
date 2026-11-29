@@ -22,6 +22,7 @@ local BOOKS_TRIES = 3        -- sends with no reply before waiting for the next 
 local REASSEMBLE_TIMEOUT = 120   -- seconds with nothing new for a half-received message
 local CATCHUP_DAYS = 14      -- finished days of price history a partner can fill in
 local CATCHUP_POLL = 2       -- seconds between checks for a quiet moment to send the next day
+local CATCHUP_HOURS = 7 * 24  -- finished hours of hour-by-hour prices a partner can fill in (History.lua keeps a week)
 
 local queue, sending = {}, false
 local incoming = {}          -- [sender .. id] = { parts, n, got, t }
@@ -305,6 +306,13 @@ local function lastDays()
   return d - CATCHUP_DAYS, d - 1
 end
 
+-- The finished hours of the last week, for the hour-by-hour catch-up (Frank, November 29:
+-- the day graph on one account had only the hours that account was online).
+local function lastHours()
+  local h = math.floor(time() / 3600)
+  return h - CATCHUP_HOURS, h - 1
+end
+
 local function catchUpNext(c)
   if catchUp ~= c then return end
   if not partnerOnline then catchUp = nil; return end
@@ -316,21 +324,30 @@ local function catchUpNext(c)
     ns:Debug("Sync: price history catch-up sent.")
     return
   end
-  local payload, items = { k = "hd", d = job.day, left = #c.days - c.i, m = {} }, 0
+  local payload, items
+  if job.hour then
+    payload, items = { k = "hh", h = job.hour, left = #c.days - c.i, m = {} }, 0
+  else
+    payload, items = { k = "hd", d = job.day, left = #c.days - c.i, m = {} }, 0
+  end
   for _, market in ipairs(job.markets) do
-    local packed, n = ns:PackHistoryDay(market, job.day)
+    local packed, n
+    if job.hour then packed, n = ns:PackHistoryHour(market, job.hour)
+    else packed, n = ns:PackHistoryDay(market, job.day) end
     if n > 0 then payload.m[market], items = packed, items + n end
   end
   if items > 0 then
     local msgs = send(payload, partner())
-    ns:Debug(("Sync: sending one day of price history, %d items in %d messages (%d days to go)."):format(items, msgs, payload.left))
+    ns:Debug(("Sync: sending one %s of price history, %d items in %d messages (%d to go)."):format(job.hour and "hour" or "day", items, msgs, payload.left))
   end
   C_Timer.After(CATCHUP_POLL, function() catchUpNext(c) end)
 end
 
 -- theirs: the partner's counts from its hello, { [market] = { [day] = items } }.
 -- mine: this account's counts for the same days, if already worked out.
-local function startCatchUp(theirs, mine)
+-- theirsH, mineH: the same for hours (a partner from before November 29 sends none, and
+-- isn't sent hours: it wouldn't read them).
+local function startCatchUp(theirs, mine, theirsH, mineH)
   if type(theirs) ~= "table" then return end
   local from, to = lastDays()
   mine = mine or ns:HistoryDayCounts(from, to)
@@ -346,17 +363,46 @@ local function startCatchUp(theirs, mine)
       days[#days + 1] = { day = day, markets = markets }
     end
   end
+  -- Then the hours, newest first: the past day's graph fills in soonest.
+  if type(theirsH) == "table" then
+    local hFrom, hTo = lastHours()
+    mineH = mineH or ns:HistoryHourCounts(hFrom, hTo)
+    for hour = hTo, hFrom, -1 do
+      local markets = {}
+      for market, counts in pairs(mineH) do
+        local t = type(theirsH[market]) == "table" and theirsH[market] or {}
+        if (counts[hour] or 0) > (tonumber(t[hour]) or 0) then markets[#markets + 1] = market end
+      end
+      if #markets > 0 then
+        table.sort(markets)
+        days[#days + 1] = { hour = hour, markets = markets }
+      end
+    end
+  end
   catchUp = #days > 0 and { days = days, i = 0 } or nil
   if catchUp then
-    ns:Debug(("Sync: %s is missing price history for %d days; sending them in the background."):format(partner(), #days))
+    ns:Debug(("Sync: %s is missing price history for %d days or hours; sending them in the background."):format(partner(), #days))
     local c = catchUp
     C_Timer.After(CATCHUP_POLL, function() catchUpNext(c) end)
   end
 end
 
-local function hello(reply, counts)
-  local from, to = lastDays()
-  send({ k = "h", v = 1, books = 2, reply = reply or nil, from = ns.CharKey(), hc = counts or ns:HistoryDayCounts(from, to) }, partner())
+-- hc: items a day for the last two weeks; hhc: items an hour for the last week.
+-- Without the counts (at login, pairing, /fl sync now) they're worked out over several
+-- frames first: a week of hours for thousands of items is too much for one.
+local helloRun
+local function hello(reply, counts, hourCounts)
+  if not (counts and hourCounts) then
+    ns.StopSlices(helloRun)
+    helloRun = ns.RunInSlices("Sync: counting price history for the hello", function()
+      return counts or ns:HistoryDayCounts(lastDays()), hourCounts or ns:HistoryHourCounts(lastHours())
+    end, function(c, h)
+      helloRun = nil
+      if partner() then hello(reply, c, h) end
+    end)
+    return
+  end
+  send({ k = "h", v = 1, books = 2, reply = reply or nil, from = ns.CharKey(), hc = counts, hhc = hourCounts }, partner())
 end
 
 ---------------------------------------------------------------------------
@@ -382,31 +428,42 @@ local function handle(payload, sender)
     -- frame, Frank's fifteenth /fl perf, November 21.)
     if ns.SlicePart then ns.SlicePart("a hello: counting days of price history") end
     local mine = ns:HistoryDayCounts(lastDays())
+    if ns.SlicePart then ns.SlicePart("a hello: counting hours of price history") end
+    local mineH = ns:HistoryHourCounts(lastHours())
     if ns.SlicePart then ns.SlicePart("a hello") end
-    if not payload.reply then hello(true, mine) end
+    if not payload.reply then hello(true, mine, mineH) end
     if first then
       ns:Print(("Sync: connected to %s."):format(partner()))
       if ns.RefreshSettings then ns:RefreshSettings() end
     end
     ns:SyncSend(false)
     -- (a version from before November 8 sends no counts, and wouldn't read the days)
-    if payload.hc then startCatchUp(payload.hc, mine) end
-  elseif payload.k == "hd" then
+    if payload.hc then startCatchUp(payload.hc, mine, payload.hhc, mineH) end
+  elseif payload.k == "hd" or payload.k == "hh" then
     partnerOnline = true
-    if ns.SlicePart then ns.SlicePart("a day of price history") end   -- (in /fl perf)
+    local hour = payload.k == "hh"
+    if ns.SlicePart then ns.SlicePart(hour and "an hour of price history" or "a day of price history") end   -- (in /fl perf)
     local n = 0
     for market, packed in pairs(type(payload.m) == "table" and payload.m or {}) do
-      n = n + ns:MergeHistoryDay(market, payload.d, packed)
+      if hour then n = n + ns:MergeHistoryHour(market, payload.h, packed)
+      else n = n + ns:MergeHistoryDay(market, payload.d, packed) end
     end
-    ns:Debug(("Sync: received one day of price history from %s, %d items changed."):format(sender, n))
-    historyGot = historyGot or { days = 0, items = 0 }
-    if n > 0 then historyGot.days, historyGot.items = historyGot.days + 1, historyGot.items + n end
-    if n > 0 and not ns.InvalidateItem and ns.InvalidateValues then ns:InvalidateValues() end   -- (else each item, History.lua)
+    ns:Debug(("Sync: received one %s of price history from %s, %d items changed."):format(hour and "hour" or "day", sender, n))
+    historyGot = historyGot or { days = 0, hours = 0, items = 0 }
+    if n > 0 then
+      if hour then historyGot.hours = (historyGot.hours or 0) + 1 else historyGot.days = historyGot.days + 1 end
+      historyGot.items = historyGot.items + n
+    end
+    if n > 0 and not hour and not ns.InvalidateItem and ns.InvalidateValues then ns:InvalidateValues() end   -- (else each item, History.lua)
     if payload.left == 0 then
-      if historyGot.days > 0 then
-        ns:Print(("Sync: filled in %d %s of price history from %s."):format(historyGot.days, historyGot.days == 1 and "day" or "days", partner()))
-        ns:RefreshUI()
+      local days, hours = historyGot.days, historyGot.hours or 0
+      if days > 0 then
+        ns:Print(("Sync: filled in %d %s of price history from %s."):format(days, days == 1 and "day" or "days", partner()))
       end
+      if hours > 0 then
+        ns:Print((hours == 1 and "Sync: filled in %d hour of hour-by-hour prices from %s." or "Sync: filled in %d hours of hour-by-hour prices from %s."):format(hours, partner()))
+      end
+      if days + hours > 0 then ns:RefreshUI() end
       historyGot = nil
     end
   elseif payload.k == "d" then

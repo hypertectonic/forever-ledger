@@ -10,7 +10,7 @@ end
 ns.PREFIX = "|cffb9a2ffForever Ledger:|r"
 
 local DEFAULTS = {
-  schema = 13,
+  schema = 14,
   charRealm = {},   -- [full name] = the realm last read for that character, for when the game gives none (schema 11)
   ahPos = {},       -- [charKey] = { point, relativePoint, x, y }: where that character moved the auction house window (AHMove.lua, schema 13)
   profAliases = {}, -- [the game's name for a profession] = English key (Professions.lua, schema 10)
@@ -50,6 +50,7 @@ local DEFAULTS = {
   -- soldSnap = { t, market, items = { [itemID] = "price:count" } }: the last full scan's counts (Prices.lua), no default
   historyQty = {},    -- [marketKey][itemID] = "day:listed|..." most listed seen each day (last 30 days)
   historyHourly = {}, -- [marketKey][itemID] = "hour:cheapest:typical:listed|..." the last 7 days hour by hour (History.lua)
+  hourProfile = {},  -- [marketKey][itemID] = "hourOfDay:ratio:n|..." each hour of the day against its day's typical price (History.lua)
   autoLive = { days = {} }, -- the automatic session records counting now: { login = record, days = { [charKey] = record } } (Sessions.lua)
   autoSessions = {},  -- finished automatic records, each login (30 days) and each day (a year), like sessions (Sessions.lua)
   dungeons = {},      -- [dungeon name] = { runs, secs, coin, drops = { [itemID] = runs it dropped in } } (Dungeons.lua, archived November 14: kept, nothing adds to it)
@@ -61,7 +62,7 @@ local DEFAULTS = {
   shopping = { lists = {} }, -- shopping lists: { lists = { { name, on, items = { { id, max, qty } } } }, current } (ShoppingLists.lua)
   watchItems = {},   -- [itemID] = { max = copper or nil for the vendor price, t = added }: watched items (Watched.lua)
   groups = { user = {}, added = {}, removed = {}, rules = {}, saved = {}, nextId = 1 }, -- groups and rules, account-wide (Groups.lua: shapes there)
-  settings = { source = "auto", maxAgeHours = 12, tooltip = true, debug = false, watch = {}, ahCut = 5, margin = 10, actionSeconds = 3, skipChars = {}, minimap = true, minimapAngle = 200, dealSound = true, dealScreen = true, dealChat = true, sellGuard = true, watchResume = true, stackTwoClicks = false, sessionValue = "best", sessionAtLogin = false, saleSound = true, deRolls = true, keepGold = 0, postUndercut = 0, vendorItemsAH = false, undercutAlerts = true, undercutSound = true, updateNotice = true, priceHelper = true, soldSummary = true,
+  settings = { source = "auto", shareCraftProfit = true, maxAgeHours = 12, tooltip = true, debug = false, watch = {}, ahCut = 5, margin = 10, actionSeconds = 3, skipChars = {}, minimap = true, minimapAngle = 200, dealSound = true, dealScreen = true, dealChat = true, sellGuard = true, watchResume = true, stackTwoClicks = false, sessionValue = "best", sessionAtLogin = false, saleSound = true, deRolls = true, keepGold = 0, postUndercut = 0, vendorItemsAH = false, undercutAlerts = true, undercutSound = true, updateNotice = true, priceHelper = true, soldSummary = true,
     dealUsualPct = 20, dealWindow = "all", dealVendorPct = 10, dealVendorMin = 0, dealHistory = "auto", dealUsualMin = 1000, dealShowThin = false, dealsSort = {}, window = {}, ahHighlight = true, ahTabs = true, ahMove = true, dashboard = {}, ledger = {}, goldMaking = {}, writs = {}, crateTab = {}, quickDE = true, quickDEKey = "ctrlalt", deFinder = {}, crates = true, recipes = {}, openFlips = true, customers = true, customerSound = true, customerWindow = true, customerChat = false,
     svcCrafting = true, svcFood = true, svcPortal = true, svcSummon = true, svcLockpick = true,
     -- Buy queue (BuyQueue.lua): what goes in it, scroll anywhere to buy, the side panel's tab.
@@ -462,6 +463,10 @@ local function combinePeriods(a, b, kind)
           keys[#keys + 1] = key
         elseif kind == "day" then
           have[2], have[3] = math.min(have[2] or f[2], f[2] or have[2]), math.max(have[3] or 0, f[3] or 0)
+        elseif kind == "profile" then
+          local hn, fn = have[3] or 0, f[3] or 0
+          if hn + fn > 0 then have[2] = ((have[2] or 0) * hn + (f[2] or 0) * fn) / (hn + fn) end
+          have[3] = math.min(hn + fn, 60)
         elseif kind == "hour" then
           -- Which came later in the hour isn't known: the typical price of the one that saw
           -- more listed (the same count: the lower), so either order gives the same row.
@@ -511,6 +516,7 @@ local function addUp(into, from)
 end
 OWN_MERGE.money = "sum"
 OWN_MERGE.historyHourly = "hour"   -- (Codex review, November 24: not the version-day layout)
+OWN_MERGE.hourProfile = "profile"   -- ("hourOfDay:ratio:n": the two averages weighed by their days)
 
 -- Renames keys (newKey) and string values (newValue) everywhere in t; two records that end
 -- up under one key are combined. kind: inside a table with its own way of combining (OWN_MERGE).
@@ -1430,6 +1436,12 @@ ns:On("ADDON_LOADED", function(name)
     ForeverLedgerDB.ahPos = ForeverLedgerDB.ahPos or {}
     ForeverLedgerDB.schema = 13
   end
+  -- Schema 14 (November 29): hourProfile, each item's prices by hour of the day, from the
+  -- hours that leave the week (History.lua). Starts empty.
+  if ForeverLedgerDB.schema < 14 then
+    ForeverLedgerDB.hourProfile = ForeverLedgerDB.hourProfile or {}
+    ForeverLedgerDB.schema = 14
+  end
   -- Settings per character (below): while a character used its own, the shared settings
   -- were also kept under settingsAccount. If the game ever saved the stand-in instead of
   -- the real table, this brings them back.
@@ -1787,6 +1799,7 @@ function ns:ApiReport()
     print(("  %s %s"):format(has(path) and "|cff7fd39cyes|r" or "|cffee8597no|r ", path))
   end
   print("  Market: " .. ns.MarketKey())
+  if ns.CraftProfitSourceState then print("  CraftProfit price source: " .. ns:CraftProfitSourceState()) end
   print(("  %s GLOBAL_MOUSE_DOWN event (Buy queue panel comes to the front)"):format(
     ns:EventKnown("GLOBAL_MOUSE_DOWN") and "|cff7fd39cyes|r" or "|cffee8597no|r "))
   for _, event in ipairs({ "AUCTION_HOUSE_BROWSE_RESULTS_ADDED", "AUCTION_HOUSE_BROWSE_FAILURE" }) do

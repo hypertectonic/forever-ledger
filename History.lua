@@ -1083,6 +1083,43 @@ end
 -- typical and the most listed. Older hours are dropped: the days keep them.
 local HOURLY_PRICE_HOURS = 7 * 24
 ns.HOURLY_PRICE_HOURS = HOURLY_PRICE_HOURS
+
+-- Hour of the day (Frank, November 29: "find trends ... best to sell and best to buy
+-- times"): when an hour leaves the week, how its cheapest compared with that day's typical
+-- price goes into the item's average for that hour of the day, local time:
+-- hourProfile[market][id] = "hourOfDay:ratio:n|...", ratio in thousandths (950 = 5% under
+-- the day's typical), n = days counted, capped so the newest weeks weigh most. Kept for
+-- good: at most 24 short entries an item. Nothing shows it yet: it needs weeks first.
+local PROFILE_CAP = 60
+local PROFILE_LO, PROFILE_HI = 200, 5000   -- (a ratio outside these is a stray listing)
+local function foldHour(id, h, cheapest, key)
+  local s = marketTable("history", key)[id]
+  if type(s) ~= "string" or not cheapest then return end
+  local t = h * 3600 + 1800
+  local day = tostring(ns.LocalDay(t))
+  local typical = tonumber(s:match("^" .. day .. ":%d+:(%d+)") or s:match("|" .. day .. ":%d+:(%d+)"))
+  if not typical or typical <= 0 then return end
+  local ratio = math.floor(cheapest / typical * 1000 + 0.5)
+  if ratio < PROFILE_LO or ratio > PROFILE_HI then return end
+  local hod = tonumber(date("%H", t))
+  local profile = marketTable("hourProfile", key)
+  local out, placed = {}, false
+  for e in (profile[id] or ""):gmatch("[^|]+") do
+    local eh, er, en = e:match("^(%d+):(%d+):(%d+)$")
+    eh, er, en = tonumber(eh), tonumber(er), tonumber(en)
+    if eh == hod then
+      e = ("%d:%.0f:%d"):format(hod, (er * en + ratio) / (en + 1), math.min(en + 1, PROFILE_CAP))
+      placed = true
+    elseif eh and eh > hod and not placed then
+      out[#out + 1] = ("%d:%d:1"):format(hod, ratio)
+      placed = true
+    end
+    out[#out + 1] = e
+  end
+  if not placed then out[#out + 1] = ("%d:%d:1"):format(hod, ratio) end
+  profile[id] = table.concat(out, "|")
+end
+ns.FoldHour = foldHour   -- (tests)
 local function recordHour(id, cheapest, typical, listed, key)
   local hourly = marketTable("historyHourly", key)
   local h = thisHour()
@@ -1096,7 +1133,7 @@ local function recordHour(id, cheapest, typical, listed, key)
     s = s .. "|"
   end
   s = s .. ("%.0f:%.0f:%.0f:%.0f"):format(h, cheapest, typical, listed or 0)
-  hourly[id] = dropOld(s, h - HOURLY_PRICE_HOURS)
+  hourly[id] = dropOld(s, h - HOURLY_PRICE_HOURS, function(old, m) foldHour(id, old, m, key) end)
 end
 
 -- key: the market (nil = the one you're at): prices from a sync partner name theirs.
@@ -1375,6 +1412,109 @@ function ns:MergeHistoryDay(market, day, packed)
 end
 
 ---------------------------------------------------------------------------
+-- Hour by hour from a sync partner (Frank, November 29: the price window's day graph on
+-- one account had only the hours that account was online). Like the days above: each
+-- hello carries how many items have a price in each finished hour of the last week, and
+-- each side sends the hours where it has more, one hour at a time.
+---------------------------------------------------------------------------
+-- { [market] = { [hour] = items } } for the hours fromHour..toHour.
+function ns:HistoryHourCounts(fromHour, toHour)
+  local out = {}
+  local hourlyAll = ns.db.historyHourly or {}
+  for _, market in ipairs(ns.KeysOf(hourlyAll)) do
+    local items, c = hourlyAll[market] or {}, nil
+    for _, id in ipairs(ns.KeysOf(items)) do
+      if ns.MaybeYield then ns.MaybeYield() end
+      local s = items[id]
+      if type(s) == "string" then
+        for h in s:gmatch("(%d+):%d+:%d+:%d+") do
+          h = tonumber(h)
+          if h >= fromHour and h <= toHour then
+            c = c or {}
+            c[h] = (c[h] or 0) + 1
+          end
+        end
+      end
+    end
+    if c then out[market] = c end
+  end
+  return out
+end
+
+-- One market's prices for one hour, packed as the days are: "id.cheapest.typical.listed"
+-- in base 36, each id a step from the one before. Returns it and how many items it holds.
+function ns:PackHistoryHour(market, hour)
+  local hourly = (ns.db.historyHourly or {})[market] or {}
+  local found, ids = {}, {}
+  local key = tostring(hour) .. ":"
+  for id, s in pairs(hourly) do
+    if type(id) == "number" and type(s) == "string" then
+      local m, a, q
+      if s:sub(1, #key) == key then m, a, q = s:match("^" .. key .. "(%d+):(%d+):(%d+)")
+      else m, a, q = s:match("|" .. key .. "(%d+):(%d+):(%d+)") end
+      if m then found[id] = { tonumber(m), tonumber(a), tonumber(q) }; ids[#ids + 1] = id end
+    end
+  end
+  table.sort(ids)
+  local out, prev = {}, 0
+  for _, id in ipairs(ids) do
+    local m, a, q = found[id][1], found[id][2], found[id][3]
+    out[#out + 1] = b36(id - prev) .. "." .. b36(m) .. "." .. (a ~= m and b36(a) or "") .. "." .. (q > 0 and b36(q) or "")
+    prev = id
+  end
+  return table.concat(out, ","), #out
+end
+
+-- One item's hour into its hour-by-hour string, in order. An hour you have keeps the
+-- lower cheapest, your own typical and the most listed. True if anything changed.
+local function mergeHour(s, h, m, a, q)
+  local out, placed, changed = {}, false, false
+  for e in s:gmatch("[^|]+") do
+    local eh, em, ea, eq = e:match("^(%d+):(%d+):(%d+):(%d+)")
+    eh = tonumber(eh)
+    if eh == h then
+      placed = true
+      local nm, nq = math.min(m, tonumber(em)), math.max(q, tonumber(eq))
+      if nm ~= tonumber(em) or nq ~= tonumber(eq) then
+        e = ("%.0f:%.0f:%s:%.0f"):format(h, nm, ea, nq)
+        changed = true
+      end
+    elseif eh and eh > h and not placed then
+      out[#out + 1] = ("%.0f:%.0f:%.0f:%.0f"):format(h, m, a, q)
+      placed, changed = true, true
+    end
+    out[#out + 1] = e
+  end
+  if not placed then
+    out[#out + 1] = ("%.0f:%.0f:%.0f:%.0f"):format(h, m, a, q)
+    changed = true
+  end
+  return table.concat(out, "|"), changed
+end
+
+-- A partner's hour: returns how many items changed. Hours older than a week, and the hour
+-- still going, aren't taken.
+function ns:MergeHistoryHour(market, hour, packed)
+  hour = tonumber(hour)
+  if type(market) ~= "string" or type(packed) ~= "string" or not hour then return 0 end
+  local now = thisHour()
+  if hour >= now or hour <= now - HOURLY_PRICE_HOURS then return 0 end
+  local hourly = marketTable("historyHourly", market)
+  local id, n = 0, 0
+  for e in (packed .. ","):gmatch("([^,]*),") do
+    if ns.MaybeYield then ns.MaybeYield() end
+    local step, m, a, q = e:match("^(%w+)%.(%w+)%.(%w*)%.(%w*)$")
+    step, m = tonumber(step or "", 36), tonumber(m or "", 36)
+    if not (step and m) then break end   -- (after a damaged entry the ids can't be trusted)
+    id = id + step
+    a, q = tonumber(a, 36) or m, tonumber(q, 36) or 0
+    local s, changed = mergeHour(hourly[id] or "", hour, m, a, q)
+    if changed then hourly[id], n = s, n + 1 end
+  end
+  return n
+end
+
+---------------------------------------------------------------------------
 -- Versions of gear with random stats ("of the Eagle"), from full scans only:
 --   historyVersions[market][id][suffix]       = "day:cheapest:listed|..."            KEEP_DAYS days
 --   historyVersionsWeekly[market][id][suffix] = "week:cheapest:listedSum:days|..."   WEEKLY_WEEKS kept
@@ -1514,7 +1654,15 @@ function ns:TrimMarketHistory()
         hist[id] = #kept > 0 and table.concat(kept, "|") or nil
       end
       if weekly[id] then weekly[id] = trimCounts(weekly[id], math.floor(d / 7) - WEEKLY_WEEKS) end
-      if hourly[id] then hourly[id] = trimCounts(hourly[id], thisHour() - HOURLY_PRICE_HOURS) end
+      if hourly[id] then
+        -- (the hours leaving the week go into the hour-of-day averages, as in recordHour)
+        local cutoff = thisHour() - HOURLY_PRICE_HOURS
+        for e in hourly[id]:gmatch("[^|]+") do
+          local oh, om = e:match("^(%d+):(%d+)")
+          if tonumber(oh) and tonumber(oh) <= cutoff then foldHour(id, tonumber(oh), tonumber(om), key) end
+        end
+        hourly[id] = trimCounts(hourly[id], cutoff)
+      end
       if qty[id] then qty[id] = trimCounts(qty[id], d - COUNT_DAYS) end
       if sold[id] then sold[id] = trimCounts(sold[id], d - COUNT_DAYS) end
     end
